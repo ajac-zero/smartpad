@@ -50,6 +50,80 @@ fn threads_dir() -> PathBuf {
     agent_dir().join("threads")
 }
 
+fn templates_dir() -> PathBuf {
+    agent_dir().join("templates")
+}
+
+// ---------- templates ----------
+
+/// Built-in templates, embedded in the binary at compile time. User templates
+/// under `.agent/templates/<name>.md` override these by name.
+const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
+    ("spec",   include_str!("templates/spec.md")),
+    ("design", include_str!("templates/design.md")),
+    ("adr",    include_str!("templates/adr.md")),
+    ("rfc",    include_str!("templates/rfc.md")),
+    ("notes",  include_str!("templates/notes.md")),
+];
+
+#[derive(Debug)]
+struct TemplateSource {
+    name: String,
+    body: String,
+    source: &'static str, // "builtin" or "user"
+}
+
+fn find_template(name: &str) -> Option<TemplateSource> {
+    // user template wins
+    let user_path = templates_dir().join(format!("{}.md", name));
+    if let Ok(body) = std::fs::read_to_string(&user_path) {
+        return Some(TemplateSource {
+            name: name.to_string(),
+            body,
+            source: "user",
+        });
+    }
+    BUILTIN_TEMPLATES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(n, b)| TemplateSource {
+            name: n.to_string(),
+            body: (*b).to_string(),
+            source: "builtin",
+        })
+}
+
+fn list_all_templates() -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    let mut user_names: Vec<String> = Vec::new();
+
+    if let Ok(rd) = std::fs::read_dir(templates_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("md") { continue; }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                user_names.push(stem.to_string());
+                out.push((stem.to_string(), "user"));
+            }
+        }
+    }
+    for (n, _) in BUILTIN_TEMPLATES {
+        if !user_names.iter().any(|u| u == n) {
+            out.push((n.to_string(), "builtin"));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn render_template(body: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = body.to_string();
+    for (k, v) in vars {
+        out = out.replace(&format!("{{{{{}}}}}", k), v);
+    }
+    out
+}
+
 fn ensure_dir(p: &Path) -> std::io::Result<()> {
     if !p.exists() {
         std::fs::create_dir_all(p)?;
@@ -131,9 +205,12 @@ pub struct NewSpecArgs {
     /// Optional longer title used in frontmatter. Defaults to `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Optional kind: "spec" (default), "design", "rfc", "notes".
+    /// Template to scaffold from. Built-in: "spec" (default), "design", "adr",
+    /// "rfc", "notes". A file at `.agent/templates/<name>.md` overrides the
+    /// built-in with the same name. Use `list_templates` to see what's
+    /// available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
+    pub template: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -261,9 +338,11 @@ impl Smartpad {
 
     #[tool(
         description = "Create a new spec scaffold at .agent/specs/YYYY-MM-DD-<slug>.md \
-        with standard frontmatter (title, status: draft, created, kind). Returns \
-        the file path; edit content with your own file tools. Refuses to overwrite \
-        an existing file."
+        using a template (default: \"spec\"; also built-in: \"design\", \"adr\", \
+        \"rfc\", \"notes\"). Templates are markdown files with {{title}}, {{name}}, \
+        {{slug}}, {{created}}, {{date}} placeholders. User templates in \
+        .agent/templates/<name>.md override built-ins. Refuses to overwrite an \
+        existing file. Edit the result with your own file tools."
     )]
     async fn new_spec(
         &self,
@@ -271,32 +350,71 @@ impl Smartpad {
     ) -> Result<CallToolResult, McpError> {
         ensure_dir(&specs_dir()).map_err(|e| err(e.to_string()))?;
         let slug = slugify(&args.name);
-        let kind = args.kind.as_deref().unwrap_or("spec");
         let title = args.title.unwrap_or_else(|| args.name.clone());
+        let template_name = args.template.as_deref().unwrap_or("spec");
+
+        let tmpl = find_template(template_name).ok_or_else(|| {
+            let available: Vec<String> = list_all_templates()
+                .into_iter()
+                .map(|(n, s)| format!("{} ({})", n, s))
+                .collect();
+            err(format!(
+                "unknown template {:?}. available: {}",
+                template_name,
+                available.join(", ")
+            ))
+        })?;
+
         let filename = format!("{}-{}.md", today(), slug);
         let path = specs_dir().join(&filename);
         if path.exists() {
             return Err(err(format!("refusing to overwrite existing file: {}", path.display())));
         }
-        let body = format!(
-            "---\n\
-             title: \"{title}\"\n\
-             status: draft\n\
-             kind: {kind}\n\
-             created: {created}\n\
-             ---\n\n\
-             # {title}\n\n\
-             ## Context\n\n\
-             ## Proposal\n\n\
-             ## Open questions\n",
-            title = title,
-            kind = kind,
-            created = now_iso(),
+
+        let created = now_iso();
+        let date = today();
+        let body = render_template(
+            &tmpl.body,
+            &[
+                ("title", title.as_str()),
+                ("name", args.name.as_str()),
+                ("slug", slug.as_str()),
+                ("created", created.as_str()),
+                ("date", date.as_str()),
+            ],
         );
+
         std::fs::write(&path, body).map_err(|e| err(e.to_string()))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "created {}\nedit with your file tools; update the `status:` frontmatter as it evolves (draft → accepted → superseded)",
-            path.display()
+            "created {} (template: {} [{}])\nedit with your file tools; update the `status:` frontmatter as it evolves",
+            path.display(),
+            tmpl.name,
+            tmpl.source,
+        ))]))
+    }
+
+    #[tool(
+        description = "List available templates for `new_spec`. Shows built-in \
+        templates and any user templates found in .agent/templates/*.md. User \
+        templates with the same name override built-ins."
+    )]
+    async fn list_templates(&self) -> Result<CallToolResult, McpError> {
+        let templates = list_all_templates();
+        let items: Vec<_> = templates
+            .into_iter()
+            .map(|(name, source)| {
+                serde_json::json!({
+                    "name": name,
+                    "source": source,
+                })
+            })
+            .collect();
+        let hint = "\n\nTo customize a template, drop a file at .agent/templates/<name>.md. \
+                    Placeholders: {{title}}, {{name}}, {{slug}}, {{created}}, {{date}}.";
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "{}{}",
+            serde_json::to_string_pretty(&items).unwrap_or_default(),
+            hint
         ))]))
     }
 
