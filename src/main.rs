@@ -1,0 +1,492 @@
+//! smartpad: a tiny MCP server that gives coding agents a shared, repo-portable
+//! scratchpad for specs and design threads.
+//!
+//! Storage model: a plain `.agent/` directory at the repo root, committed to
+//! git so it travels with the repo. This server owns *structure and
+//! discoverability*, not storage — agents read and write files with their own
+//! file tools. The tools here enforce naming conventions, provide an overview
+//! for fresh sessions, and give append-only semantics for collaboration
+//! threads.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use rmcp::{
+    ErrorData as McpError, ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::*,
+    schemars,
+    tool, tool_handler, tool_router,
+    transport::stdio,
+};
+
+// ---------- repo root discovery ----------
+
+/// Walk up from `start` looking for a directory containing `.git` or an
+/// existing `.agent/`. Falls back to `start` if none is found.
+fn find_repo_root(start: &Path) -> PathBuf {
+    let mut cur: &Path = start;
+    loop {
+        if cur.join(".git").exists() || cur.join(".agent").is_dir() {
+            return cur.to_path_buf();
+        }
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => return start.to_path_buf(),
+        }
+    }
+}
+
+fn agent_dir() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    find_repo_root(&cwd).join(".agent")
+}
+
+fn specs_dir() -> PathBuf {
+    agent_dir().join("specs")
+}
+
+fn threads_dir() -> PathBuf {
+    agent_dir().join("threads")
+}
+
+fn ensure_dir(p: &Path) -> std::io::Result<()> {
+    if !p.exists() {
+        std::fs::create_dir_all(p)?;
+    }
+    Ok(())
+}
+
+// ---------- helpers ----------
+
+fn slugify(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut last_dash = false;
+    for c in input.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() { "untitled".into() } else { out }
+}
+
+fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+fn now_iso() -> String {
+    chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+}
+
+/// Extract a title from markdown frontmatter or first H1.
+fn extract_title(body: &str) -> Option<String> {
+    let mut lines = body.lines();
+    if let Some(first) = lines.next() {
+        if first.trim() == "---" {
+            for line in lines.by_ref() {
+                if line.trim() == "---" { break; }
+                if let Some(rest) = line.strip_prefix("title:") {
+                    return Some(rest.trim().trim_matches('"').to_string());
+                }
+            }
+        }
+    }
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("# ") {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+fn extract_status(body: &str) -> Option<String> {
+    let mut lines = body.lines();
+    if lines.next()?.trim() != "---" { return None; }
+    for line in lines {
+        if line.trim() == "---" { break; }
+        if let Some(rest) = line.strip_prefix("status:") {
+            return Some(rest.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn err(msg: impl Into<String>) -> McpError {
+    McpError::internal_error(msg.into(), None)
+}
+
+// ---------- tool params ----------
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct NewSpecArgs {
+    /// Short human name for the spec, e.g. "auth flow". Will be slugified.
+    pub name: String,
+    /// Optional longer title used in frontmatter. Defaults to `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional kind: "spec" (default), "design", "rfc", "notes".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct NewThreadArgs {
+    /// Short human name for the thread, e.g. "auth flow critique". Slugified.
+    pub name: String,
+    /// One-line topic describing what the thread is about.
+    pub topic: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AppendThreadArgs {
+    /// Thread name or filename (with or without .md). Slugified for lookup.
+    pub name: String,
+    /// Who is posting — typically the agent's name or role.
+    pub author: String,
+    /// The content of this turn. Markdown allowed.
+    pub body: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SearchArgs {
+    /// Substring to search for (case-insensitive). Not a regex.
+    pub query: String,
+}
+
+// ---------- server ----------
+
+#[derive(Clone)]
+pub struct Smartpad {
+    tool_router: ToolRouter<Smartpad>,
+}
+
+#[tool_router]
+impl Smartpad {
+    pub fn new() -> Self {
+        Self { tool_router: Self::tool_router() }
+    }
+
+    #[tool(
+        description = "Show a summary of the .agent/ scratchpad in this repo: \
+        counts of specs and threads, and their names. Call this first when \
+        joining a new project to discover what prior agents have written."
+    )]
+    async fn overview(&self) -> Result<CallToolResult, McpError> {
+        let root = agent_dir();
+        if !root.exists() {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                "No scratchpad yet. .agent/ will be created at {} on first \
+                 new_spec / new_thread call. Suggested layout:\n\
+                   .agent/specs/     — design docs, specs, RFCs\n\
+                   .agent/threads/   — append-only collaboration logs",
+                root.display()
+            ))]));
+        }
+
+        let specs = list_dir_md(&specs_dir());
+        let threads = list_dir_md(&threads_dir());
+
+        let mut out = String::new();
+        out.push_str(&format!("Scratchpad: {}\n\n", root.display()));
+
+        out.push_str(&format!("Specs ({}):\n", specs.len()));
+        if specs.is_empty() {
+            out.push_str("  (none)\n");
+        } else {
+            for entry in &specs {
+                let title = read_title(&entry.path).unwrap_or_else(|| entry.name.clone());
+                let status = read_status(&entry.path)
+                    .map(|s| format!(" [{}]", s))
+                    .unwrap_or_default();
+                out.push_str(&format!("  - {}{}  ({})\n", title, status, entry.name));
+            }
+        }
+
+        out.push_str(&format!("\nThreads ({}):\n", threads.len()));
+        if threads.is_empty() {
+            out.push_str("  (none)\n");
+        } else {
+            for entry in &threads {
+                let title = read_title(&entry.path).unwrap_or_else(|| entry.name.clone());
+                out.push_str(&format!("  - {}  ({})\n", title, entry.name));
+            }
+        }
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(out)]))
+    }
+
+    #[tool(description = "List specs in .agent/specs/ with titles, status, and file paths.")]
+    async fn list_specs(&self) -> Result<CallToolResult, McpError> {
+        let entries = list_dir_md(&specs_dir());
+        let items: Vec<_> = entries
+            .into_iter()
+            .map(|e| {
+                serde_json::json!({
+                    "file": e.name,
+                    "path": e.path.display().to_string(),
+                    "title": read_title(&e.path),
+                    "status": read_status(&e.path),
+                })
+            })
+            .collect();
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&items).unwrap_or_default(),
+        )]))
+    }
+
+    #[tool(description = "List collaboration threads in .agent/threads/ with topics and file paths.")]
+    async fn list_threads(&self) -> Result<CallToolResult, McpError> {
+        let entries = list_dir_md(&threads_dir());
+        let items: Vec<_> = entries
+            .into_iter()
+            .map(|e| {
+                serde_json::json!({
+                    "file": e.name,
+                    "path": e.path.display().to_string(),
+                    "topic": read_title(&e.path),
+                })
+            })
+            .collect();
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string_pretty(&items).unwrap_or_default(),
+        )]))
+    }
+
+    #[tool(
+        description = "Create a new spec scaffold at .agent/specs/YYYY-MM-DD-<slug>.md \
+        with standard frontmatter (title, status: draft, created, kind). Returns \
+        the file path; edit content with your own file tools. Refuses to overwrite \
+        an existing file."
+    )]
+    async fn new_spec(
+        &self,
+        Parameters(args): Parameters<NewSpecArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        ensure_dir(&specs_dir()).map_err(|e| err(e.to_string()))?;
+        let slug = slugify(&args.name);
+        let kind = args.kind.as_deref().unwrap_or("spec");
+        let title = args.title.unwrap_or_else(|| args.name.clone());
+        let filename = format!("{}-{}.md", today(), slug);
+        let path = specs_dir().join(&filename);
+        if path.exists() {
+            return Err(err(format!("refusing to overwrite existing file: {}", path.display())));
+        }
+        let body = format!(
+            "---\n\
+             title: \"{title}\"\n\
+             status: draft\n\
+             kind: {kind}\n\
+             created: {created}\n\
+             ---\n\n\
+             # {title}\n\n\
+             ## Context\n\n\
+             ## Proposal\n\n\
+             ## Open questions\n",
+            title = title,
+            kind = kind,
+            created = now_iso(),
+        );
+        std::fs::write(&path, body).map_err(|e| err(e.to_string()))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "created {}\nedit with your file tools; update the `status:` frontmatter as it evolves (draft → accepted → superseded)",
+            path.display()
+        ))]))
+    }
+
+    #[tool(
+        description = "Create a new collaboration thread at .agent/threads/<slug>.md \
+        with a topic header. Use append_thread to add turns; do not edit the file \
+        directly — turn ordering matters."
+    )]
+    async fn new_thread(
+        &self,
+        Parameters(args): Parameters<NewThreadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        ensure_dir(&threads_dir()).map_err(|e| err(e.to_string()))?;
+        let slug = slugify(&args.name);
+        let filename = format!("{}.md", slug);
+        let path = threads_dir().join(&filename);
+        if path.exists() {
+            return Err(err(format!("thread already exists: {}", path.display())));
+        }
+        let body = format!(
+            "---\n\
+             title: \"{topic}\"\n\
+             kind: thread\n\
+             created: {created}\n\
+             ---\n\n\
+             # {topic}\n\n\
+             _Append-only. Use the `append_thread` tool to add turns._\n",
+            topic = args.topic,
+            created = now_iso(),
+        );
+        std::fs::write(&path, body).map_err(|e| err(e.to_string()))?;
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "created {}",
+            path.display()
+        ))]))
+    }
+
+    #[tool(
+        description = "Append a turn to a collaboration thread. This is the only \
+        safe way to update a thread — it enforces append-only semantics so \
+        parallel agents cannot clobber each other's turns. Creates the thread \
+        if it does not exist."
+    )]
+    async fn append_thread(
+        &self,
+        Parameters(args): Parameters<AppendThreadArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        ensure_dir(&threads_dir()).map_err(|e| err(e.to_string()))?;
+        let slug = slugify(args.name.trim_end_matches(".md"));
+        let path = threads_dir().join(format!("{}.md", slug));
+
+        if !path.exists() {
+            let header = format!(
+                "---\n\
+                 title: \"{slug}\"\n\
+                 kind: thread\n\
+                 created: {created}\n\
+                 ---\n\n\
+                 # {slug}\n\n",
+                slug = slug,
+                created = now_iso(),
+            );
+            std::fs::write(&path, header).map_err(|e| err(e.to_string()))?;
+        }
+
+        let turn = format!(
+            "\n---\n\n**{author}** — {ts}\n\n{body}\n",
+            author = args.author.trim(),
+            ts = now_iso(),
+            body = args.body.trim_end(),
+        );
+
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|e| err(e.to_string()))?;
+        f.write_all(turn.as_bytes()).map_err(|e| err(e.to_string()))?;
+
+        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+            "appended to {}",
+            path.display()
+        ))]))
+    }
+
+    #[tool(
+        description = "Case-insensitive substring search across all .agent/ markdown files. \
+        Returns matching file paths with the line number and matched line."
+    )]
+    async fn search(
+        &self,
+        Parameters(args): Parameters<SearchArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let root = agent_dir();
+        if !root.exists() {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                "no .agent/ directory yet",
+            )]));
+        }
+        let needle = args.query.to_lowercase();
+        let mut hits: Vec<String> = Vec::new();
+        for entry in walkdir::WalkDir::new(&root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+        {
+            let path = entry.path();
+            let Ok(content) = std::fs::read_to_string(path) else { continue };
+            for (i, line) in content.lines().enumerate() {
+                if line.to_lowercase().contains(&needle) {
+                    hits.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+                    if hits.len() >= 200 { break; }
+                }
+            }
+            if hits.len() >= 200 { break; }
+        }
+        let text = if hits.is_empty() {
+            format!("no matches for {:?}", args.query)
+        } else {
+            hits.join("\n")
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for Smartpad {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(
+            ServerCapabilities::builder().enable_tools().build(),
+        )
+        .with_server_info(Implementation::from_build_env())
+        .with_instructions(
+            "smartpad — a shared scratchpad for coding agents, stored under \
+             .agent/ at the repo root and committed to git so it travels with \
+             the repo.\n\n\
+             Workflow:\n\
+             1. Call `overview` at the start of a session to see what prior \
+                agents have written.\n\
+             2. Use `new_spec` to scaffold a design doc, then edit the file \
+                with your normal file tools.\n\
+             3. Use `new_thread` + `append_thread` for multi-agent back-and-forth \
+                critiques. Never edit thread files directly — always append.\n\
+             4. `search` finds substrings across all scratchpad files.\n\n\
+             Reading and editing spec files uses your standard file tools; \
+             smartpad owns structure, discoverability, and append-only \
+             collaboration — not raw file I/O."
+                .to_string(),
+        )
+    }
+}
+
+// ---------- listing helpers ----------
+
+struct Entry {
+    name: String,
+    path: PathBuf,
+}
+
+fn list_dir_md(dir: &Path) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    for e in rd.flatten() {
+        let path = e.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("md") { continue; }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        out.push(Entry { name, path });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn read_title(path: &Path) -> Option<String> {
+    let body = std::fs::read_to_string(path).ok()?;
+    extract_title(&body)
+}
+
+fn read_status(path: &Path) -> Option<String> {
+    let body = std::fs::read_to_string(path).ok()?;
+    extract_status(&body)
+}
+
+// ---------- main ----------
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    // Logs to stderr so they don't corrupt the stdio JSON-RPC stream.
+    // Kept minimal: no tracing_subscriber dependency.
+    let service = Smartpad::new().serve(stdio()).await?;
+    service.waiting().await?;
+    Ok(())
+}
