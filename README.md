@@ -41,13 +41,62 @@ GitHub, reviewable in PRs, but out of the way.
 | `overview`       | Summary of specs and threads — call this first in a session. |
 | `list_specs`     | JSON list of specs with titles and status.                   |
 | `list_threads`   | JSON list of threads with topics.                            |
-| `new_spec`       | Create a spec scaffold with dated filename + frontmatter.    |
+| `list_templates` | Show built-in and user-defined templates.                    |
+| `new_spec`       | Create a spec scaffold from a template.                      |
 | `new_thread`     | Create a collaboration thread.                               |
 | `append_thread`  | Add a turn to a thread (append-only, safe for parallel agents). |
 | `search`         | Case-insensitive substring search across `.agent/`.          |
 
 Reading and editing spec content uses the agent's own file tools. Threads
 must only be appended to via `append_thread` to preserve turn ordering.
+
+## Concepts: spec vs thread
+
+- **Spec** — a **document**. One canonical artifact. Mutable (agents edit it
+  as the design evolves). Has a lifecycle (`draft → accepted → superseded`).
+  The current answer.
+- **Thread** — a **conversation**. An append-only log of turns from one or
+  more agents. Records the *reasoning* — critiques, rejected alternatives,
+  back-and-forth — not the conclusion.
+
+Rough mapping to PR terminology: specs are the PR description, threads are
+the PR comments.
+
+## Templates
+
+`new_spec` scaffolds a file from a named template. Built-in templates:
+
+| Template | Purpose | Lifecycle |
+| --- | --- | --- |
+| `spec`   | General design doc (default) | mutable, `draft → accepted → superseded` |
+| `design` | Detailed technical design with goals/non-goals/alternatives | mutable |
+| `adr`    | Architecture Decision Record — records one decision | **immutable after `accepted`; supersede rather than edit** |
+| `rfc`    | Proposal seeking input | mutable until accepted |
+| `notes`  | Exploratory notes, no lifecycle | mutable |
+
+**Custom templates**: drop a file at `.agent/templates/<name>.md` and it
+overrides the built-in with the same name (or adds a new one). Placeholders
+substituted at scaffold time:
+
+- `{{title}}` — the title (falls back to `name`)
+- `{{name}}` — the raw name passed in
+- `{{slug}}` — slugified name (used in filename)
+- `{{created}}` — ISO 8601 timestamp
+- `{{date}}` — `YYYY-MM-DD`
+
+Example minimal custom template:
+
+```md
+---
+title: "{{title}}"
+kind: postmortem
+created: {{created}}
+---
+# {{title}}
+## What happened
+## Root cause
+## Prevention
+```
 
 ## Install
 
