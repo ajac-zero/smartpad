@@ -3,7 +3,7 @@
 A tiny MCP server that gives coding agents a shared, repo-portable scratchpad
 for specs, design docs, and multi-agent design threads.
 
-- **Storage lives in the repo** at `.agent/`, committed to git, so it travels
+- **Storage lives in the repo** at `.agents/`, committed to git, so it travels
   with clones and across machines.
 - **The server owns structure, not I/O** — agents read and edit files with
   their normal file tools. smartpad provides discovery, naming conventions,
@@ -27,7 +27,7 @@ GitHub, reviewable in PRs, but out of the way.
 
 ```
 <repo>/
-  .agent/
+  .agents/
     specs/
       2026-07-30-auth-flow-redesign.md    # frontmatter + sections
     threads/
@@ -36,7 +36,7 @@ GitHub, reviewable in PRs, but out of the way.
 
 ## Resources
 
-Every markdown file under `.agent/` is exposed as an MCP resource so clients
+Every markdown file under `.agents/` is exposed as an MCP resource so clients
 (Claude Desktop, opencode, etc.) can enumerate and read them directly — no
 tool call needed.
 
@@ -45,7 +45,7 @@ tool call needed.
 - `mimeType`: `text/markdown`
 - `description`: derived from frontmatter title + status (e.g. `Auth Flow [draft]`)
 
-Reads are safe: URIs are rooted inside `.agent/` and path traversal is
+Reads are safe: URIs are rooted inside `.agents/` and path traversal is
 rejected.
 
 ## Tools
@@ -59,7 +59,7 @@ rejected.
 | `new_spec`       | Create a spec scaffold from a template.                      |
 | `new_thread`     | Create a collaboration thread.                               |
 | `append_thread`  | Add a turn to a thread (append-only, safe for parallel agents). |
-| `search`         | Case-insensitive substring search across `.agent/`.          |
+| `search`         | Case-insensitive substring search across `.agents/`.          |
 
 Reading and editing spec content uses the agent's own file tools. Threads
 must only be appended to via `append_thread` to preserve turn ordering.
@@ -88,7 +88,7 @@ the PR comments.
 | `rfc`    | Proposal seeking input | mutable until accepted |
 | `notes`  | Exploratory notes, no lifecycle | mutable |
 
-**Custom templates**: drop a file at `.agent/templates/<name>.md` and it
+**Custom templates**: drop a file at `.agents/templates/<name>.md` and it
 overrides the built-in with the same name (or adds a new one). Placeholders
 substituted at scaffold time:
 
@@ -140,7 +140,7 @@ Example (Claude Desktop, opencode, etc.):
 ```
 
 The server discovers the repo root by walking up from the client's working
-directory looking for a `.git/` or existing `.agent/`.
+directory looking for a `.git/` or existing `.agents/`.
 
 ## Recommended AGENTS.md snippet
 
@@ -152,14 +152,14 @@ the scratchpad:
 
 This repo uses the `smartpad` MCP for agent-authored specs and design threads.
 At the start of a session, call the `overview` tool to see what prior agents
-have written under `.agent/`. Use `new_spec` for new design docs and
+have written under `.agents/`. Use `new_spec` for new design docs and
 `new_thread` + `append_thread` for multi-agent critique.
 ```
 
 ## Design notes
 
 - No SQLite, no index file, no watchers. The filesystem is the database.
-- No config. The `.agent/` location is convention.
+- No config. The `.agents/` location is convention.
 - Repo root is discovered by walking up from the cwd. Falls back to cwd.
 - Frontmatter is plain YAML-ish; parsed with a hand-written scanner, no
   serde-yaml dependency.

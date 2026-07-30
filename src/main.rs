@@ -1,7 +1,7 @@
 //! smartpad: a tiny MCP server that gives coding agents a shared, repo-portable
 //! scratchpad for specs and design threads.
 //!
-//! Storage model: a plain `.agent/` directory at the repo root, committed to
+//! Storage model: a plain `.agents/` directory at the repo root, committed to
 //! git so it travels with the repo. This server owns *structure and
 //! discoverability*, not storage — agents read and write files with their own
 //! file tools. The tools here enforce naming conventions, provide an overview
@@ -25,11 +25,11 @@ use serde_json::json;
 // ---------- repo root discovery ----------
 
 /// Walk up from `start` looking for a directory containing `.git` or an
-/// existing `.agent/`. Falls back to `start` if none is found.
+/// existing `.agents/`. Falls back to `start` if none is found.
 fn find_repo_root(start: &Path) -> PathBuf {
     let mut cur: &Path = start;
     loop {
-        if cur.join(".git").exists() || cur.join(".agent").is_dir() {
+        if cur.join(".git").exists() || cur.join(".agents").is_dir() {
             return cur.to_path_buf();
         }
         match cur.parent() {
@@ -41,7 +41,7 @@ fn find_repo_root(start: &Path) -> PathBuf {
 
 fn agent_dir() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    find_repo_root(&cwd).join(".agent")
+    find_repo_root(&cwd).join(".agents")
 }
 
 fn specs_dir() -> PathBuf {
@@ -59,7 +59,7 @@ fn templates_dir() -> PathBuf {
 // ---------- templates ----------
 
 /// Built-in templates, embedded in the binary at compile time. User templates
-/// under `.agent/templates/<name>.md` override these by name.
+/// under `.agents/templates/<name>.md` override these by name.
 const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
     ("spec",   include_str!("templates/spec.md")),
     ("design", include_str!("templates/design.md")),
@@ -208,7 +208,7 @@ pub struct NewSpecArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Template to scaffold from. Built-in: "spec" (default), "design", "adr",
-    /// "rfc", "notes". A file at `.agent/templates/<name>.md` overrides the
+    /// "rfc", "notes". A file at `.agents/templates/<name>.md` overrides the
     /// built-in with the same name. Use `list_templates` to see what's
     /// available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,7 +253,7 @@ impl Smartpad {
     }
 
     #[tool(
-        description = "Show a summary of the .agent/ scratchpad in this repo: \
+        description = "Show a summary of the .agents/ scratchpad in this repo: \
         counts of specs and threads, and their names. Call this first when \
         joining a new project to discover what prior agents have written."
     )]
@@ -261,10 +261,10 @@ impl Smartpad {
         let root = agent_dir();
         if !root.exists() {
             return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                "No scratchpad yet. .agent/ will be created at {} on first \
+                "No scratchpad yet. .agents/ will be created at {} on first \
                  new_spec / new_thread call. Suggested layout:\n\
-                   .agent/specs/     — design docs, specs, RFCs\n\
-                   .agent/threads/   — append-only collaboration logs",
+                   .agents/specs/     — design docs, specs, RFCs\n\
+                   .agents/threads/   — append-only collaboration logs",
                 root.display()
             ))]));
         }
@@ -301,7 +301,7 @@ impl Smartpad {
         Ok(CallToolResult::success(vec![ContentBlock::text(out)]))
     }
 
-    #[tool(description = "List specs in .agent/specs/ with titles, status, and file paths.")]
+    #[tool(description = "List specs in .agents/specs/ with titles, status, and file paths.")]
     async fn list_specs(&self) -> Result<CallToolResult, McpError> {
         let entries = list_dir_md(&specs_dir());
         let items: Vec<_> = entries
@@ -320,7 +320,7 @@ impl Smartpad {
         )]))
     }
 
-    #[tool(description = "List collaboration threads in .agent/threads/ with topics and file paths.")]
+    #[tool(description = "List collaboration threads in .agents/threads/ with topics and file paths.")]
     async fn list_threads(&self) -> Result<CallToolResult, McpError> {
         let entries = list_dir_md(&threads_dir());
         let items: Vec<_> = entries
@@ -339,11 +339,11 @@ impl Smartpad {
     }
 
     #[tool(
-        description = "Create a new spec scaffold at .agent/specs/YYYY-MM-DD-<slug>.md \
+        description = "Create a new spec scaffold at .agents/specs/YYYY-MM-DD-<slug>.md \
         using a template (default: \"spec\"; also built-in: \"design\", \"adr\", \
         \"rfc\", \"notes\"). Templates are markdown files with {{title}}, {{name}}, \
         {{slug}}, {{created}}, {{date}} placeholders. User templates in \
-        .agent/templates/<name>.md override built-ins. Refuses to overwrite an \
+        .agents/templates/<name>.md override built-ins. Refuses to overwrite an \
         existing file. Edit the result with your own file tools."
     )]
     async fn new_spec(
@@ -397,7 +397,7 @@ impl Smartpad {
 
     #[tool(
         description = "List available templates for `new_spec`. Shows built-in \
-        templates and any user templates found in .agent/templates/*.md. User \
+        templates and any user templates found in .agents/templates/*.md. User \
         templates with the same name override built-ins."
     )]
     async fn list_templates(&self) -> Result<CallToolResult, McpError> {
@@ -411,7 +411,7 @@ impl Smartpad {
                 })
             })
             .collect();
-        let hint = "\n\nTo customize a template, drop a file at .agent/templates/<name>.md. \
+        let hint = "\n\nTo customize a template, drop a file at .agents/templates/<name>.md. \
                     Placeholders: {{title}}, {{name}}, {{slug}}, {{created}}, {{date}}.";
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "{}{}",
@@ -421,7 +421,7 @@ impl Smartpad {
     }
 
     #[tool(
-        description = "Create a new collaboration thread at .agent/threads/<slug>.md \
+        description = "Create a new collaboration thread at .agents/threads/<slug>.md \
         with a topic header. Use append_thread to add turns; do not edit the file \
         directly — turn ordering matters."
     )]
@@ -503,7 +503,7 @@ impl Smartpad {
     }
 
     #[tool(
-        description = "Case-insensitive substring search across all .agent/ markdown files. \
+        description = "Case-insensitive substring search across all .agents/ markdown files. \
         Returns matching file paths with the line number and matched line."
     )]
     async fn search(
@@ -513,7 +513,7 @@ impl Smartpad {
         let root = agent_dir();
         if !root.exists() {
             return Ok(CallToolResult::success(vec![ContentBlock::text(
-                "no .agent/ directory yet",
+                "no .agents/ directory yet",
             )]));
         }
         let needle = args.query.to_lowercase();
@@ -555,9 +555,9 @@ impl ServerHandler for Smartpad {
         .with_server_info(Implementation::from_build_env())
         .with_instructions(
             "smartpad — a shared scratchpad for coding agents, stored under \
-             .agent/ at the repo root and committed to git so it travels with \
+             .agents/ at the repo root and committed to git so it travels with \
              the repo.\n\n\
-             Every markdown file under .agent/ is exposed as an MCP resource \
+             Every markdown file under .agents/ is exposed as an MCP resource \
              (URI: smartpad:///<relative-path>) so clients can enumerate and \
              read them directly. Editing goes through your normal file tools \
              or through append_thread for threads.\n\n\
