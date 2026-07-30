@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use rmcp::{
-    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::*,
     schemars,
     service::RequestContext,
     tool, tool_handler, tool_router,
     transport::stdio,
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
 };
 use serde_json::json;
 
@@ -61,11 +61,11 @@ fn templates_dir() -> PathBuf {
 /// Built-in templates, embedded in the binary at compile time. User templates
 /// under `.agents/templates/<name>.md` override these by name.
 const BUILTIN_TEMPLATES: &[(&str, &str)] = &[
-    ("spec",   include_str!("templates/spec.md")),
+    ("spec", include_str!("templates/spec.md")),
     ("design", include_str!("templates/design.md")),
-    ("adr",    include_str!("templates/adr.md")),
-    ("rfc",    include_str!("templates/rfc.md")),
-    ("notes",  include_str!("templates/notes.md")),
+    ("adr", include_str!("templates/adr.md")),
+    ("rfc", include_str!("templates/rfc.md")),
+    ("notes", include_str!("templates/notes.md")),
 ];
 
 #[derive(Debug)]
@@ -102,7 +102,9 @@ fn list_all_templates() -> Vec<(String, &'static str)> {
     if let Ok(rd) = std::fs::read_dir(templates_dir()) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("md") { continue; }
+            if p.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                 user_names.push(stem.to_string());
                 out.push((stem.to_string(), "user"));
@@ -150,7 +152,11 @@ fn slugify(input: &str) -> String {
     while out.ends_with('-') {
         out.pop();
     }
-    if out.is_empty() { "untitled".into() } else { out }
+    if out.is_empty() {
+        "untitled".into()
+    } else {
+        out
+    }
 }
 
 fn today() -> String {
@@ -158,7 +164,9 @@ fn today() -> String {
 }
 
 fn now_iso() -> String {
-    chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+    chrono::Local::now()
+        .format("%Y-%m-%dT%H:%M:%S%:z")
+        .to_string()
 }
 
 /// Extract a title from markdown frontmatter or first H1.
@@ -167,7 +175,9 @@ fn extract_title(body: &str) -> Option<String> {
     if let Some(first) = lines.next() {
         if first.trim() == "---" {
             for line in lines.by_ref() {
-                if line.trim() == "---" { break; }
+                if line.trim() == "---" {
+                    break;
+                }
                 if let Some(rest) = line.strip_prefix("title:") {
                     return Some(rest.trim().trim_matches('"').to_string());
                 }
@@ -184,9 +194,13 @@ fn extract_title(body: &str) -> Option<String> {
 
 fn extract_status(body: &str) -> Option<String> {
     let mut lines = body.lines();
-    if lines.next()?.trim() != "---" { return None; }
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
     for line in lines {
-        if line.trim() == "---" { break; }
+        if line.trim() == "---" {
+            break;
+        }
         if let Some(rest) = line.strip_prefix("status:") {
             return Some(rest.trim().trim_matches('"').to_string());
         }
@@ -243,13 +257,24 @@ pub struct SearchArgs {
 
 #[derive(Clone)]
 pub struct Smartpad {
+    // Populated and read by the `#[tool_router]` / `#[tool_handler]` macros at
+    // runtime; clippy can't see that use so we allow the "unused field" lint.
+    #[allow(dead_code)]
     tool_router: ToolRouter<Smartpad>,
+}
+
+impl Default for Smartpad {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[tool_router]
 impl Smartpad {
     pub fn new() -> Self {
-        Self { tool_router: Self::tool_router() }
+        Self {
+            tool_router: Self::tool_router(),
+        }
     }
 
     #[tool(
@@ -320,7 +345,9 @@ impl Smartpad {
         )]))
     }
 
-    #[tool(description = "List collaboration threads in .agents/threads/ with topics and file paths.")]
+    #[tool(
+        description = "List collaboration threads in .agents/threads/ with topics and file paths."
+    )]
     async fn list_threads(&self) -> Result<CallToolResult, McpError> {
         let entries = list_dir_md(&threads_dir());
         let items: Vec<_> = entries
@@ -370,7 +397,10 @@ impl Smartpad {
         let filename = format!("{}-{}.md", today(), slug);
         let path = specs_dir().join(&filename);
         if path.exists() {
-            return Err(err(format!("refusing to overwrite existing file: {}", path.display())));
+            return Err(err(format!(
+                "refusing to overwrite existing file: {}",
+                path.display()
+            )));
         }
 
         let created = now_iso();
@@ -494,7 +524,8 @@ impl Smartpad {
             .append(true)
             .open(&path)
             .map_err(|e| err(e.to_string()))?;
-        f.write_all(turn.as_bytes()).map_err(|e| err(e.to_string()))?;
+        f.write_all(turn.as_bytes())
+            .map_err(|e| err(e.to_string()))?;
 
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "appended to {}",
@@ -525,14 +556,20 @@ impl Smartpad {
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
         {
             let path = entry.path();
-            let Ok(content) = std::fs::read_to_string(path) else { continue };
+            let Ok(content) = std::fs::read_to_string(path) else {
+                continue;
+            };
             for (i, line) in content.lines().enumerate() {
                 if line.to_lowercase().contains(&needle) {
                     hits.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
-                    if hits.len() >= 200 { break; }
+                    if hits.len() >= 200 {
+                        break;
+                    }
                 }
             }
-            if hits.len() >= 200 { break; }
+            if hits.len() >= 200 {
+                break;
+            }
         }
         let text = if hits.is_empty() {
             format!("no matches for {:?}", args.query)
@@ -580,7 +617,10 @@ impl ServerHandler for Smartpad {
         let root = agent_dir();
         let mut resources: Vec<Resource> = Vec::new();
         if !root.exists() {
-            return Ok(ListResourcesResult { resources, ..Default::default() });
+            return Ok(ListResourcesResult {
+                resources,
+                ..Default::default()
+            });
         }
         for entry in walkdir::WalkDir::new(&root)
             .into_iter()
@@ -589,7 +629,9 @@ impl ServerHandler for Smartpad {
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
         {
             let path = entry.path();
-            let Ok(rel) = path.strip_prefix(&root) else { continue };
+            let Ok(rel) = path.strip_prefix(&root) else {
+                continue;
+            };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             let uri = format!("smartpad:///{}", rel_str);
             let name = path
@@ -604,7 +646,10 @@ impl ServerHandler for Smartpad {
             resources.push(res);
         }
         resources.sort_by(|a, b| a.uri.cmp(&b.uri));
-        Ok(ListResourcesResult { resources, ..Default::default() })
+        Ok(ListResourcesResult {
+            resources,
+            ..Default::default()
+        })
     }
 
     async fn read_resource(
@@ -664,11 +709,21 @@ struct Entry {
 
 fn list_dir_md(dir: &Path) -> Vec<Entry> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else { return out };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
     for e in rd.flatten() {
         let path = e.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("md") { continue; }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
         out.push(Entry { name, path });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
