@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "A tiny MCP server that gives coding agents a shared, repo-portable scratchpad for specs and design threads"
 license = "MIT"
+repository = "https://github.com/ajac-zero/smartpad"
+homepage = "https://github.com/ajac-zero/smartpad"
+readme = "README.md"
+keywords = ["mcp", "agents", "specs", "scratchpad"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "smartpad"
