@@ -12,13 +12,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use rmcp::{
-    ErrorData as McpError, ServerHandler, ServiceExt,
+    ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::*,
     schemars,
+    service::RequestContext,
     tool, tool_handler, tool_router,
     transport::stdio,
 };
+use serde_json::json;
 
 // ---------- repo root discovery ----------
 
@@ -545,26 +547,111 @@ impl Smartpad {
 impl ServerHandler for Smartpad {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(
-            ServerCapabilities::builder().enable_tools().build(),
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
         )
         .with_server_info(Implementation::from_build_env())
         .with_instructions(
             "smartpad — a shared scratchpad for coding agents, stored under \
              .agent/ at the repo root and committed to git so it travels with \
              the repo.\n\n\
+             Every markdown file under .agent/ is exposed as an MCP resource \
+             (URI: smartpad:///<relative-path>) so clients can enumerate and \
+             read them directly. Editing goes through your normal file tools \
+             or through append_thread for threads.\n\n\
              Workflow:\n\
-             1. Call `overview` at the start of a session to see what prior \
-                agents have written.\n\
+             1. Call `overview` (or read resources) at the start of a session \
+                to see what prior agents have written.\n\
              2. Use `new_spec` to scaffold a design doc, then edit the file \
                 with your normal file tools.\n\
              3. Use `new_thread` + `append_thread` for multi-agent back-and-forth \
-                critiques. Never edit thread files directly — always append.\n\
-             4. `search` finds substrings across all scratchpad files.\n\n\
-             Reading and editing spec files uses your standard file tools; \
-             smartpad owns structure, discoverability, and append-only \
-             collaboration — not raw file I/O."
+                critiques. Never edit thread files directly — always append."
                 .to_string(),
         )
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let root = agent_dir();
+        let mut resources: Vec<Resource> = Vec::new();
+        if !root.exists() {
+            return Ok(ListResourcesResult { resources, ..Default::default() });
+        }
+        for entry in walkdir::WalkDir::new(&root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+        {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(&root) else { continue };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let uri = format!("smartpad:///{}", rel_str);
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel_str)
+                .to_string();
+
+            let mut res = Resource::new(uri, name);
+            res.description = build_description(path);
+            res.mime_type = Some("text/markdown".to_string());
+            resources.push(res);
+        }
+        resources.sort_by(|a, b| a.uri.cmp(&b.uri));
+        Ok(ListResourcesResult { resources, ..Default::default() })
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let uri = request.uri.clone();
+        let rel = uri.strip_prefix("smartpad:///").ok_or_else(|| {
+            McpError::resource_not_found(
+                "unsupported uri scheme",
+                Some(json!({ "uri": uri.clone() })),
+            )
+        })?;
+
+        // Reject path traversal.
+        if rel.contains("..") || rel.starts_with('/') {
+            return Err(McpError::resource_not_found(
+                "invalid resource path",
+                Some(json!({ "uri": uri })),
+            ));
+        }
+
+        let path = agent_dir().join(rel);
+        let content = std::fs::read_to_string(&path).map_err(|_| {
+            McpError::resource_not_found("resource not found", Some(json!({ "uri": uri.clone() })))
+        })?;
+
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(content, uri)]).into())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        Ok(ListResourceTemplatesResult::default())
+    }
+}
+
+/// Build a resource description from frontmatter — includes status when present
+/// so clients can distinguish drafts, accepted specs, etc. at a glance.
+fn build_description(path: &Path) -> Option<String> {
+    let title = read_title(path)?;
+    match read_status(path) {
+        Some(status) => Some(format!("{} [{}]", title, status)),
+        None => Some(title),
     }
 }
 

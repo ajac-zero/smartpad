@@ -34,6 +34,20 @@ GitHub, reviewable in PRs, but out of the way.
       auth-flow-critique.md               # append-only turns
 ```
 
+## Resources
+
+Every markdown file under `.agent/` is exposed as an MCP resource so clients
+(Claude Desktop, opencode, etc.) can enumerate and read them directly — no
+tool call needed.
+
+- URI scheme: `smartpad:///<relative-path>`
+  (e.g. `smartpad:///specs/2026-07-30-auth-flow.md`)
+- `mimeType`: `text/markdown`
+- `description`: derived from frontmatter title + status (e.g. `Auth Flow [draft]`)
+
+Reads are safe: URIs are rooted inside `.agent/` and path traversal is
+rejected.
+
 ## Tools
 
 | Tool             | Purpose                                                      |
