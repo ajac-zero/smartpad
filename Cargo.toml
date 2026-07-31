@@ -1,6 +1,6 @@
 [package]
 name = "smartpad"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A tiny MCP server that gives coding agents a shared, repo-portable scratchpad for specs and design threads"
 license = "MIT"
